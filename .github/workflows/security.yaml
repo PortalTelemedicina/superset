@@ -1,0 +1,59 @@
+name: Security
+
+# Pipeline de segurança da PTM (opção B do onboarding, ver o README do ptm-security).
+# Copie para .github/workflows/security.yaml SEM alterar nada além do schedule. O que roda
+# (SAST, SCA, DAST), os limiares e as exceções são a política central do repositório, no
+# repos.yml do ptm-security (.github/actions/security-config/repos.yml), alterada por PR lá.
+# Toda a lógica fica em PortalTelemedicina/ptm-security/.github/workflows/security-template.yaml.
+#
+# Como este workflow evita ficar "Waiting for status to be reported":
+#
+#   1. O job se chama "security": o ruleset exige o check "security / security-gate" (id do
+#      job chamador + nome do job de gate do template). Outro id produz um check que ninguém
+#      reporta.
+#   2. Não há filtro "paths:" nem "paths-ignore:". Com filtro, um PR que não toca os caminhos
+#      listados nunca dispara o workflow e o check exigido fica pendente. O DAST não roda em
+#      PR (só no schedule e no workflow_dispatch): nos PRs ele fica skipped e o gate reporta.
+#   3. Nenhuma execução de PR é cancelada sem que outra a substitua para o MESMO PR (ver
+#      "concurrency"); fora de PR, nenhuma execução é cancelada.
+#
+# Limite conhecido: o GitHub não executa workflows de "pull_request" enquanto o PR tiver
+# conflito de merge. O check fica pendente até o conflito ser resolvido.
+
+# Os findings do SAST só vão ao ClickUp a partir da branch PADRÃO do repositório (o template
+# confere); as outras branches daqui só rodam o scan e o gate.
+on:
+  pull_request:
+    branches: [master, main, development, dev]
+  push:
+    branches: [master, main, development, dev]
+  workflow_dispatch:
+  # Scan agendado: hoje só tem efeito com o DAST ligado (o SAST não roda em schedule enquanto
+  # sast.on_schedule da política for false). Use um minuto/hora diferente por repositório para não
+  # disparar todos ao mesmo tempo, e fora da hora cheia.
+  # schedule:
+  #   - cron: "17 6 * * 1"
+
+# Privilégio mínimo: a SOMA do que os scans pedem; o template restringe por job. Um workflow
+# chamado nunca recebe mais permissão do que o chamador concede.
+# - contents: ler o código (checkout).
+# - pull-requests: o gate do SAST lista os arquivos do PR.
+# - id-token: o scan completo do SAST na branch padrão pede um token OIDC para se autenticar no
+#   ptm-sec-robot (envio ao ClickUp). Não dá acesso a nenhum segredo; o token só prova qual
+#   repositório, commit e workflow o geraram.
+permissions:
+  contents: read
+  pull-requests: read
+  id-token: write
+
+# - PR: um novo push no mesmo PR cancela a execução do commit anterior (já obsoleta).
+# - Push/dispatch/schedule: o grupo inclui o SHA, então cada commit tem o seu próprio grupo.
+concurrency:
+  group: security-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  security:
+    uses: PortalTelemedicina/ptm-security/.github/workflows/security-template.yaml@development
+    # Sem "with:": a política vem do repos.yml do ptm-security. Um input que o template não
+    # declara faz o workflow falhar.
