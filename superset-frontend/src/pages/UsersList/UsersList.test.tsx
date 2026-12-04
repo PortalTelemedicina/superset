@@ -245,4 +245,41 @@ describe('UsersList', () => {
       window.featureFlags = {};
     }
   });
+
+  test('resets the password sending only the new password', async () => {
+    const putEndpoint = 'glob:*/api/v1/security/users/1';
+    fetchMock.put(putEndpoint, { result: {} });
+    await renderAndWait();
+
+    const table = screen.getByRole('table');
+    const resetAction = within(table).queryAllByTestId(
+      'user-list-reset-password-action',
+    )[0];
+    fireEvent.click(resetAction);
+    expect(screen.queryByTestId('Reset Password-modal')).toBeInTheDocument();
+
+    fireEvent.change(
+      screen.getByPlaceholderText("Enter the user's new password"),
+      {
+        target: { value: 'NovaSenha#123' },
+      },
+    );
+    fireEvent.change(
+      screen.getByPlaceholderText("Confirm the user's password"),
+      {
+        target: { value: 'NovaSenha#123' },
+      },
+    );
+    const saveButton = await screen.findByRole('button', { name: 'Save' });
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    fireEvent.click(saveButton);
+
+    await waitFor(() => {
+      const calls = fetchMock.callHistory.calls(putEndpoint);
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(calls[0].options?.body as string)).toEqual({
+        password: 'NovaSenha#123',
+      });
+    });
+  });
 });
