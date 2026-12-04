@@ -38,6 +38,13 @@ export const updateUser = async (user_Id: number, values: FormValues) => {
   });
 };
 
+export const resetUserPassword = async (userId: number, password: string) => {
+  await SupersetClient.put({
+    endpoint: `/api/v1/security/users/${userId}`,
+    jsonPayload: { password },
+  });
+};
+
 export const deleteUser = async (userId: number) =>
   SupersetClient.delete({
     endpoint: `/api/v1/security/users/${userId}`,
