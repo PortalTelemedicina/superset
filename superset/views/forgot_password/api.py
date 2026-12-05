@@ -18,11 +18,14 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from flask import current_app as app, request, Response
 from flask_appbuilder.api import expose, safe
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from marshmallow import ValidationError
+from sqlalchemy import func
+from sqlalchemy.orm.exc import MultipleResultsFound
 from werkzeug.security import generate_password_hash
 
 from superset import is_feature_enabled
@@ -57,6 +60,23 @@ class ForgotPasswordRestApi(BaseSupersetApi):
             app.config["SECRET_KEY"],
             salt=app.config.get("FORGOT_PASSWORD_TOKEN_SALT", "forgot-password-salt"),
         )
+
+    def _find_user_by_email(self, email: str) -> Any:
+        """Busca o usuário pelo email sem diferenciar maiúsculas.
+
+        O find_user do FAB compara o email exato, então quem tinha maiúscula
+        no cadastro nunca era encontrado.
+        """
+        sm = self.appbuilder.sm
+        try:
+            return (
+                sm.session.query(sm.user_model)
+                .filter(func.lower(sm.user_model.email) == email.strip().lower())
+                .one_or_none()
+            )
+        except MultipleResultsFound:
+            logger.error("Multiple users found for the same email (case-insensitive)")
+            return None
 
     def _get_reset_url(self, token: str) -> str:
         base_url = app.config.get("FORGOT_PASSWORD_BASE_URL")
@@ -155,7 +175,7 @@ class ForgotPasswordRestApi(BaseSupersetApi):
             "um link para redefinir sua senha.",
         )
 
-        user = self.appbuilder.sm.find_user(email=email)
+        user = self._find_user_by_email(email)
         if not user or not user.is_active:
             logger.info("Password reset requested for unknown/inactive email")
             return generic_response
@@ -236,7 +256,7 @@ class ForgotPasswordRestApi(BaseSupersetApi):
             logger.warning("Invalid password reset token used")
             return self.response_400(message="Link de redefinição inválido.")
 
-        user = self.appbuilder.sm.find_user(email=email)
+        user = self._find_user_by_email(email)
         if not user or not user.is_active:
             return self.response_400(message="Usuário não encontrado ou inativo.")
 
