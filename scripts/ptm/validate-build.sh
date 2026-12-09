@@ -101,6 +101,8 @@ USE_OXLINT=false
 [[ -f oxlint.json ]] && USE_OXLINT=true
 
 if $USE_OXLINT; then
+    # Mesmo limite do script "type" do upstream; com o default o tsc estoura a memória
+    export NODE_OPTIONS="${NODE_OPTIONS:-} --max-old-space-size=8192"
     info "Running npm run plugins:build (project references)..."
     if npm run plugins:build 2>&1 | tail -5; then
         record_pass "plugins:build completed"
