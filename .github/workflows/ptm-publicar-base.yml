@@ -1,0 +1,176 @@
+# Publica a imagem base superset-fork-master e troca o FROM do superset-custom-image.
+#
+# Push em upgrade/6.0 (prd) ou upgrade/6.1 (dev):
+# 1. checagem: scripts/ptm/validate-build.sh --quick (npm ci, tsc e eslint do código PTM). Falhou, para.
+# 2. base: docker build --target ci, teste de fumaça e push de superset-fork-master:<sha do commit>.
+#    Tag nova a cada commit; nunca sobrescreve uma existente.
+# 3. from: o app ptm-superset-cicd abre e mergeia no superset-custom-image, na mesma branch, o PR
+#    que troca o FROM. O merge dispara o "Publicar imagem" de lá, que leva até o deploy.
+# Este arquivo é o mesmo nas duas branches; ao mudar, levar a mudança para as duas.
+#
+# Push no GCR via Workload Identity Federation (pool github do ptm-devops, SA gha-superset-fork,
+# definida no ptm-terraform-gcp). Não há chave de service account.
+# App: variable PTM_SUPERSET_CICD_APP_ID e secret PTM_SUPERSET_CICD_PRIVATE_KEY (fonte: Secret Manager
+# ptm-superset-cicd-github-app-key no ptm-data-prod).
+
+name: PTM - Publicar imagem base
+
+on:
+  push:
+    branches: [upgrade/6.0, upgrade/6.1]
+    # Mudança só em doc ou workflow não gera imagem; para testar, usar o disparo manual.
+    paths-ignore: ["**.md", "docs/**", ".github/**"]
+  workflow_dispatch:
+    inputs:
+      trocar_from:
+        description: Abrir e mergear o PR do FROM no superset-custom-image
+        type: boolean
+        default: true
+
+concurrency:
+  group: ptm-publicar-base-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: us.gcr.io/ptm-devops/superset-fork-master
+  CUSTOM_REPO: PortalTelemedicina/superset-custom-image
+
+jobs:
+  checagem:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      # A versão do Node muda por branch (20 na 6.0, 22 na 6.1); vem do engines do package.json.
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: superset-frontend/package.json
+          cache: npm
+          cache-dependency-path: superset-frontend/package-lock.json
+
+      - name: validate-build --quick
+        run: bash scripts/ptm/validate-build.sh --quick
+
+  base:
+    needs: checagem
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # O build do frontend não cabe no disco padrão do runner.
+      - name: Liberar disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/463060376704/locations/global/workloadIdentityPools/github/providers/github-provider
+          service_account: gha-superset-fork@ptm-devops.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Login no GCR
+        run: gcloud --quiet auth configure-docker us.gcr.io
+
+      - name: Tag nova
+        run: |
+          if gcloud container images describe "$IMAGE:$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "::error::$IMAGE:$GITHUB_SHA já existe no registry; não sobrescrevo tag."
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ci
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha,scope=base-${{ github.ref_name }}
+          cache-to: type=gha,mode=max,scope=base-${{ github.ref_name }}
+
+      # portal.schemas fica de fora: falta na 6.0 de prd desde antes (débito conhecido).
+      - name: Teste de fumaça
+        run: |
+          docker run --rm --entrypoint sh "$IMAGE:$GITHUB_SHA" -c '
+            set -e
+            superset version
+            python -c "import superset.extensions.portal"
+            python -c "import psycopg2"
+          '
+
+      - name: Push
+        run: docker push "$IMAGE:$GITHUB_SHA"
+
+      - name: Resumo
+        run: |
+          {
+            echo "### Imagem base publicada"
+            echo "\`$IMAGE:$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  from:
+    needs: base
+    if: github.event_name == 'push' || inputs.trocar_from
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          app-id: ${{ vars.PTM_SUPERSET_CICD_APP_ID }}
+          private-key: ${{ secrets.PTM_SUPERSET_CICD_PRIVATE_KEY }}
+          owner: PortalTelemedicina
+          repositories: superset-custom-image
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CUSTOM_REPO }}
+          token: ${{ steps.app-token.outputs.token }}
+          ref: ${{ github.ref_name }}
+
+      - name: Trocar o FROM
+        run: |
+          sed -i "1s|^FROM us.gcr.io/ptm-devops/superset-fork-master:.*|FROM $IMAGE:$GITHUB_SHA|" Dockerfile
+          head -n 1 Dockerfile
+          if git diff --quiet; then
+            echo "O custom-image já está na base $GITHUB_SHA. Nada a fazer."
+            echo "SEM_MUDANCA=1" >> "$GITHUB_ENV"
+          fi
+
+      # Na mesma branch do fork; o merge dispara o Publicar imagem do custom-image.
+      - name: Abrir e mergear o PR
+        if: env.SEM_MUDANCA != '1'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BASE_BRANCH: ${{ github.ref_name }}
+        run: |
+          SHORT="${GITHUB_SHA:0:7}"
+          BRANCH="chore/base-$SHORT"
+          COMMIT_URL="${{ github.server_url }}/${{ github.repository }}/commit/$GITHUB_SHA"
+          git config user.name "ptm-superset-cicd[bot]"
+          git config user.email "366596355+ptm-superset-cicd[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -am "chore: base do fork $SHORT"
+          git push origin "$BRANCH"
+          URL=$(gh pr create --repo "$CUSTOM_REPO" --base "$BASE_BRANCH" --head "$BRANCH" \
+            --title "chore: base do fork $SHORT" \
+            --body "Troca o \`FROM\` para \`$IMAGE:$GITHUB_SHA\`, gerada de $COMMIT_URL (branch \`$BASE_BRANCH\`).
+
+          PR aberto pelo workflow PTM - Publicar imagem base do fork.")
+          gh pr merge "$URL" --merge --delete-branch
+          echo "PR do FROM: $URL (mergeado)" >> "$GITHUB_STEP_SUMMARY"
