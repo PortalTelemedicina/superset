@@ -22,7 +22,7 @@
 #   ./scripts/ptm/validate-build.sh [--quick | --full]
 #
 # Modes:
-#   --quick   TypeScript check + lint only (fast, ~2-3 min)
+#   --quick   TypeScript check + lint only (fast, ~2-3 min; ~5+ min na 6.1 por causa do plugins:build)
 #   --full    Full build + backend checks (slow, ~10-15 min)
 #   (default) --quick
 # ==============================================================================
@@ -95,6 +95,22 @@ fi
 step 3 "TypeScript type checking"
 # ==============================================================================
 
+# A partir da 6.1 o frontend usa oxlint e project references: o tsc da raiz
+# dá TS6305 se os plugins não estiverem buildados (mesmo fluxo do CI upstream).
+USE_OXLINT=false
+[[ -f oxlint.json ]] && USE_OXLINT=true
+
+if $USE_OXLINT; then
+    # Mesmo limite do script "type" do upstream; com o default o tsc estoura a memória
+    export NODE_OPTIONS="${NODE_OPTIONS:-} --max-old-space-size=8192"
+    info "Running npm run plugins:build (project references)..."
+    if npm run plugins:build 2>&1 | tail -5; then
+        record_pass "plugins:build completed"
+    else
+        record_fail "plugins:build failed"
+    fi
+fi
+
 info "Running tsc --noEmit (this may take a minute)..."
 
 if npx tsc --noEmit 2>&1 | tail -20; then
@@ -116,16 +132,26 @@ step 4 "ESLint check on PTM code"
 
 info "Linting PTM frontend code..."
 
-if npx eslint src/ptm/ --ext .ts,.tsx --quiet 2>&1; then
-    record_pass "ESLint: src/ptm/ clean"
+# Na 6.1 o .eslintrc ficou só como legado e acusa falso positivo
+# (storybook/prefer-pascal-case em hooks); o lint oficial é o oxlint.
+if $USE_OXLINT; then
+    if npx oxlint --config oxlint.json --quiet src/ptm/ src/setup/setupCodeOverrides.ts 2>&1; then
+        record_pass "oxlint: src/ptm/ e setupCodeOverrides.ts clean"
+    else
+        record_fail "oxlint errors in src/ptm/ or setupCodeOverrides.ts"
+    fi
 else
-    record_fail "ESLint errors in src/ptm/"
-fi
+    if npx eslint src/ptm/ --ext .ts,.tsx --quiet 2>&1; then
+        record_pass "ESLint: src/ptm/ clean"
+    else
+        record_fail "ESLint errors in src/ptm/"
+    fi
 
-if npx eslint src/setup/setupCodeOverrides.ts --quiet 2>&1; then
-    record_pass "ESLint: setupCodeOverrides.ts clean"
-else
-    record_fail "ESLint errors in setupCodeOverrides.ts"
+    if npx eslint src/setup/setupCodeOverrides.ts --quiet 2>&1; then
+        record_pass "ESLint: setupCodeOverrides.ts clean"
+    else
+        record_fail "ESLint errors in setupCodeOverrides.ts"
+    fi
 fi
 
 # ==============================================================================
