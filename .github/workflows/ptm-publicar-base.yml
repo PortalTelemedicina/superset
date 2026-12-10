@@ -105,7 +105,9 @@ jobs:
       # portal.schemas fica de fora: falta na 6.0 de prd desde antes (débito conhecido).
       - name: Teste de fumaça
         run: |
-          docker run --rm --entrypoint sh "$IMAGE:$GITHUB_SHA" -c '
+          # O superset se recusa a subir com a SECRET_KEY padrão; chave aleatória só para o teste
+          docker run --rm -e SUPERSET_SECRET_KEY="$(openssl rand -base64 42)" \
+            --entrypoint sh "$IMAGE:$GITHUB_SHA" -c '
             set -e
             superset version
             python -c "import superset.extensions.portal"
