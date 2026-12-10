@@ -49,8 +49,8 @@ MODE="${1:---quick}"
 PASS=0
 FAIL=0
 
-record_pass() { ok "$*"; ((PASS++)); }
-record_fail() { error "$*"; ((FAIL++)); }
+record_pass() { ok "$*"; PASS=$((PASS+1)); }
+record_fail() { error "$*"; FAIL=$((FAIL+1)); }
 
 # ==============================================================================
 step 1 "Check Node.js & npm"
