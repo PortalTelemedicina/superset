@@ -95,6 +95,8 @@ fi
 step 3 "TypeScript type checking"
 # ==============================================================================
 
+# Com o heap padrão o tsc estoura a memória no frontend inteiro
+export NODE_OPTIONS="${NODE_OPTIONS:-} --max-old-space-size=8192"
 info "Running tsc --noEmit (this may take a minute)..."
 
 if npx tsc --noEmit 2>&1 | tail -20; then
