@@ -49,8 +49,8 @@ MODE="${1:---quick}"
 PASS=0
 FAIL=0
 
-record_pass() { ok "$*"; ((PASS++)); }
-record_fail() { error "$*"; ((FAIL++)); }
+record_pass() { ok "$*"; PASS=$((PASS+1)); }
+record_fail() { error "$*"; FAIL=$((FAIL+1)); }
 
 # ==============================================================================
 step 1 "Check Node.js & npm"
@@ -95,6 +95,8 @@ fi
 step 3 "TypeScript type checking"
 # ==============================================================================
 
+# Com o heap padrão o tsc estoura a memória no frontend inteiro
+export NODE_OPTIONS="${NODE_OPTIONS:-} --max-old-space-size=8192"
 info "Running tsc --noEmit (this may take a minute)..."
 
 if npx tsc --noEmit 2>&1 | tail -20; then
