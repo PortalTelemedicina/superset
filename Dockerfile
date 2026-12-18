@@ -229,6 +229,9 @@ COPY superset-core superset-core
 
 RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
     /app/docker/pip-install.sh --requires-build-essential -r requirements/base.txt
+# Commit real do build; o setup.py grava no version_info.json. Declarado aqui, depois das
+# dependências, para não invalidar o cache delas a cada commit.
+ARG GIT_SHA=""
 # Install the superset package
 RUN --mount=type=cache,target=${SUPERSET_HOME}/.cache/uv \
     uv pip install -e .
