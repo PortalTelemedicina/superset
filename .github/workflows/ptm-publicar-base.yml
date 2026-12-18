@@ -99,6 +99,7 @@ jobs:
           load: true
           push: false
           tags: ${{ env.IMAGE }}:${{ github.sha }}
+          build-args: GIT_SHA=${{ github.sha }}
           cache-from: type=gha,scope=base-${{ github.ref_name }}
           cache-to: type=gha,mode=max,scope=base-${{ github.ref_name }}
 
@@ -113,6 +114,13 @@ jobs:
             python -c "import superset.extensions.portal"
             python -c "import psycopg2"
           '
+          # A versão exibida tem de apontar para o commit do build
+          SHA_NA_IMAGEM=$(docker run --rm --entrypoint python "$IMAGE:$GITHUB_SHA" -c \
+            'import json; print(json.load(open("/app/superset/static/version_info.json"))["GIT_SHA"])')
+          if [ "$SHA_NA_IMAGEM" != "$GITHUB_SHA" ]; then
+            echo "::error::version_info.json com GIT_SHA '$SHA_NA_IMAGEM', esperado $GITHUB_SHA"
+            exit 1
+          fi
 
       - name: Push
         run: docker push "$IMAGE:$GITHUB_SHA"
