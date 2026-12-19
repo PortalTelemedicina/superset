@@ -1,0 +1,131 @@
+# SAST da PTM: Semgrep nos arquivos alterados de cada PR para as branches da PTM.
+#
+# Por que não usa o security.yaml padrão do ptm-security: este repositório é público (fork do
+# apache/superset) e o ptm-security é privado; o GitHub não deixa um repositório público chamar
+# workflow de um privado. Este arquivo reproduz o gate do pipeline central (semgrep-template.yaml):
+#   - mesma imagem do Semgrep e mesmos rulesets (profiles/default.yml do ptm-security);
+#   - só os arquivos alterados no PR são analisados;
+#   - bloqueia findings de severidade ERROR;
+#   - nosemgrep e .semgrepignore não valem; exceções ficam em SAST_EXCLUDE, abaixo.
+# Não há scan completo: o código é quase todo do upstream, e o que importa é o que a PTM altera.
+#
+# O repositório é público: os findings aparecem no log e no resumo do job para qualquer pessoa.
+#
+# O job "security-gate" é o check exigido pelo ruleset. Este arquivo é o mesmo em upgrade/6.0,
+# upgrade/6.1 e master; ao mudar, levar a mudança para as três.
+
+name: PTM - Security
+
+on:
+  pull_request:
+    branches: [upgrade/6.0, upgrade/6.1, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ptm-security-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  RULESETS: p/security-audit p/owasp-top-ten p/secrets
+  # Exceções aprovadas pelo AppSec, uma por linha: "<regra> <caminho ou glob>  # motivo". Exemplo:
+  #   SAST_EXCLUDE: |
+  #     python.lang.security.audit.formatted-sql-query.formatted-sql-query superset/ptm/x.py  # motivo
+  SAST_EXCLUDE: ""
+
+jobs:
+  security-gate:
+    name: security-gate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    container:
+      image: semgrep/semgrep:1.185.0@sha256:67518c174185a2043fdbed16c70631b79209499b3671178e7194379b48295a0d
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Arquivos alterados no PR
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git diff --name-only --diff-filter=ACMRT "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+          echo "Arquivos alterados: $(wc -l < "$RUNNER_TEMP/changed.txt")"
+          cat "$RUNNER_TEMP/changed.txt"
+
+      - name: Semgrep nos arquivos alterados
+        run: |
+          set -eu
+          # Igual ao modo central do ptm-security: .semgrepignore do repositório não vale.
+          find . -name .semgrepignore -not -path './.git/*' -delete
+          mkdir -p semgrep_gate
+          n=0
+          while IFS= read -r f; do
+            [ -f "$f" ] || continue
+            mkdir -p "semgrep_gate/$(dirname "$f")"
+            cp "$f" "semgrep_gate/$f"
+            n=$((n + 1))
+          done < "$RUNNER_TEMP/changed.txt"
+          if [ "$n" -eq 0 ]; then
+            echo "Nenhum arquivo a analisar."
+            echo '{"results": [], "errors": []}' > "$RUNNER_TEMP/report.json"
+            exit 0
+          fi
+          echo "Arquivos a analisar: $n"
+          set -f
+          CONFIG=""
+          for r in $RULESETS; do CONFIG="$CONFIG --config=$r"; done
+          set +f
+          rc=0
+          semgrep scan $CONFIG --severity=ERROR --disable-nosem --metrics=off \
+            --json --output="$RUNNER_TEMP/report.json" semgrep_gate/ || rc=$?
+          if [ "$rc" -ge 2 ]; then
+            echo "::error::semgrep falhou (exit $rc)"
+            exit "$rc"
+          fi
+
+      - name: Resultado
+        run: |
+          python3 - "$RUNNER_TEMP/report.json" <<'EOF'
+          import fnmatch, json, os, sys
+
+          excludes = []
+          for line in os.environ.get("SAST_EXCLUDE", "").splitlines():
+              line = line.split("#", 1)[0].strip()
+              if line:
+                  rule, path = line.split(None, 1)
+                  excludes.append((rule, path.strip()))
+
+          results = json.load(open(sys.argv[1])).get("results", [])
+          blocked, skipped = [], []
+          for r in results:
+              path = r["path"].removeprefix("semgrep_gate/")
+              rule = r["check_id"]
+              item = (rule, path, r["start"]["line"], r["extra"].get("message", "").strip().splitlines()[0][:200])
+              excluded = any(rule == er and fnmatch.fnmatch(path, ep) for er, ep in excludes)
+              (skipped if excluded else blocked).append(item)
+
+          out = ["## PTM - Security (Semgrep)", ""]
+          if blocked:
+              out += [f"**{len(blocked)} finding(s) de severidade ERROR bloqueiam o merge.** "
+                      "Corrija no PR; se for falso positivo, fale com o AppSec.", "",
+                      "| Regra | Arquivo | Linha | Mensagem |", "|---|---|---|---|"]
+              out += [f"| `{ru}` | `{pa}` | {li} | {me.replace('|', '/')} |" for ru, pa, li, me in blocked]
+          else:
+              out.append("Nenhum finding de severidade ERROR nos arquivos alterados.")
+          if skipped:
+              out += ["", f"{len(skipped)} finding(s) ignorado(s) por exceção aprovada (SAST_EXCLUDE)."]
+          text = "\n".join(out) + "\n"
+          print(text)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              open(summary, "a").write(text)
+          for ru, pa, li, me in blocked:
+              print(f"::error file={pa},line={li}::{ru}: {me}")
+          sys.exit(1 if blocked else 0)
+          EOF
