@@ -29,6 +29,9 @@ with open(PACKAGE_JSON) as package_file:
 
 
 def get_git_sha() -> str:
+    # No build da imagem o .git fica fora do contexto (.dockerignore); o SHA vem do build-arg
+    if sha := os.environ.get("GIT_SHA", "").strip():
+        return sha
     try:
         output = subprocess.check_output(["git", "rev-parse", "HEAD"])  # noqa: S603, S607
         return output.decode().strip()
