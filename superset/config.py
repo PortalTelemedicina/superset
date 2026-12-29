@@ -1661,6 +1661,13 @@ FORGOT_PASSWORD_TOKEN_EXPIRATION = 3600
 FORGOT_PASSWORD_TOKEN_SALT = "forgot-password-salt"  # noqa: S105
 # Base URL for reset links in emails. If None, auto-detected from request
 FORGOT_PASSWORD_BASE_URL: str | None = None
+# Rate limits dos endpoints publicos /api/v1/forgot-password/{request,reset}.
+# So valem com RATELIMIT_ENABLED=True. Em multiplos pods/workers, configure
+# RATELIMIT_STORAGE_URI com storage compartilhado (ex.: redis); memory:// conta
+# por processo e multiplica o limite efetivo.
+FORGOT_PASSWORD_IP_RATE_LIMIT = "5 per minute;20 per hour"  # noqa: S105
+FORGOT_PASSWORD_EMAIL_RATE_LIMIT = "3 per hour"  # noqa: S105
+RESET_PASSWORD_IP_RATE_LIMIT = "10 per minute;50 per hour"  # noqa: S105
 
 ENABLE_CHUNK_ENCODING = False
 
