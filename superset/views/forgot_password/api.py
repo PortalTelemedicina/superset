@@ -17,11 +17,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import threading
 from typing import Any
 
 from flask import current_app as app, request, Response
 from flask_appbuilder.api import expose, safe
+from flask_appbuilder.utils.limit import Limit
+from flask_limiter.util import get_remote_address
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from marshmallow import ValidationError
 from sqlalchemy import func
@@ -44,6 +48,46 @@ from superset.views.forgot_password.tokens import (
 
 logger = logging.getLogger(__name__)
 
+REQUEST_RESET_ENDPOINT = "ForgotPasswordRestApi.request_reset"
+RESET_PASSWORD_ENDPOINT = "ForgotPasswordRestApi.reset_password"  # noqa: S105
+
+# Defaults usados quando a config nao define os limites (ver superset/config.py).
+DEFAULT_FORGOT_PASSWORD_IP_RATE_LIMIT = "5 per minute;20 per hour"  # noqa: S105
+DEFAULT_FORGOT_PASSWORD_EMAIL_RATE_LIMIT = "3 per hour"  # noqa: S105
+DEFAULT_RESET_PASSWORD_IP_RATE_LIMIT = "10 per minute;50 per hour"  # noqa: S105
+
+
+def _forgot_password_ip_limit() -> str:
+    return app.config.get(
+        "FORGOT_PASSWORD_IP_RATE_LIMIT", DEFAULT_FORGOT_PASSWORD_IP_RATE_LIMIT
+    )
+
+
+def _forgot_password_email_limit() -> str:
+    return app.config.get(
+        "FORGOT_PASSWORD_EMAIL_RATE_LIMIT", DEFAULT_FORGOT_PASSWORD_EMAIL_RATE_LIMIT
+    )
+
+
+def _reset_password_ip_limit() -> str:
+    return app.config.get(
+        "RESET_PASSWORD_IP_RATE_LIMIT", DEFAULT_RESET_PASSWORD_IP_RATE_LIMIT
+    )
+
+
+def _email_rate_limit_key() -> str:
+    """Chave do limiter por email (normalizado e com hash, sem PII no storage).
+
+    Cai para o IP quando o corpo nao tem um email valido, para que um corpo
+    malformado nao escape do limite.
+    """
+    payload = request.get_json(silent=True)
+    email = payload.get("email") if isinstance(payload, dict) else None
+    if isinstance(email, str) and email.strip():
+        digest = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
+        return f"forgot-password-email:{digest}"
+    return get_remote_address()
+
 
 class ForgotPasswordRestApi(BaseSupersetApi):
     """REST API for self-service password reset.
@@ -54,6 +98,31 @@ class ForgotPasswordRestApi(BaseSupersetApi):
 
     resource_name = "forgot-password"
     openapi_spec_tag = "Forgot Password"
+
+    # Endpoints publicos: precisam de rate limit proprio. O limite de auth do
+    # FAB (AUTH_RATE_LIMIT) so cobre o blueprint do AuthView. Os limites do FAB
+    # sao aplicados ao blueprint inteiro, por isso cada um e restrito ao seu
+    # endpoint via exempt_when (contadores por rota sao independentes).
+    limits = [
+        Limit(
+            limit_value=_forgot_password_ip_limit,
+            key_func=None,  # key_func padrao do limiter (IP / RATELIMIT_KEY_FUNC)
+            methods=("POST",),
+            exempt_when=lambda: request.endpoint != REQUEST_RESET_ENDPOINT,
+        ),
+        Limit(
+            limit_value=_forgot_password_email_limit,
+            key_func=_email_rate_limit_key,
+            methods=("POST",),
+            exempt_when=lambda: request.endpoint != REQUEST_RESET_ENDPOINT,
+        ),
+        Limit(
+            limit_value=_reset_password_ip_limit,
+            key_func=None,
+            methods=("POST",),
+            exempt_when=lambda: request.endpoint != RESET_PASSWORD_ENDPOINT,
+        ),
+    ]
     openapi_spec_component_schemas = (
         ForgotPasswordRequestSchema,
         ResetPasswordRequestSchema,
@@ -89,7 +158,13 @@ class ForgotPasswordRestApi(BaseSupersetApi):
             base_url = request.host_url.rstrip("/")
         return f"{base_url}/reset-password/?token={token}"
 
-    def _send_reset_email(self, email: str, reset_url: str, first_name: str) -> None:
+    def _send_reset_email(
+        self,
+        email: str,
+        reset_url: str,
+        first_name: str,
+        smtp_config: dict[str, Any] | None = None,
+    ) -> None:
         subject = "Superset – Redefinição de Senha"
         html_content = f"""
         <html>
@@ -112,7 +187,17 @@ class ForgotPasswordRestApi(BaseSupersetApi):
         </body>
         </html>
         """
-        smtp_config = {
+        smtp_config = smtp_config or self._get_smtp_config()
+        send_email_smtp(
+            to=email,
+            subject=subject,
+            html_content=html_content,
+            config=smtp_config,
+        )
+
+    @staticmethod
+    def _get_smtp_config() -> dict[str, Any]:
+        return {
             "SMTP_HOST": app.config["SMTP_HOST"],
             "SMTP_PORT": app.config["SMTP_PORT"],
             "SMTP_STARTTLS": app.config["SMTP_STARTTLS"],
@@ -123,12 +208,33 @@ class ForgotPasswordRestApi(BaseSupersetApi):
             "SMTP_SSL_SERVER_AUTH": app.config["SMTP_SSL_SERVER_AUTH"],
             "EMAIL_HEADER_MUTATOR": app.config["EMAIL_HEADER_MUTATOR"],
         }
-        send_email_smtp(
-            to=email,
-            subject=subject,
-            html_content=html_content,
-            config=smtp_config,
-        )
+
+    def _dispatch_reset_email(
+        self, email: str, reset_url: str, first_name: str, user_id: Any
+    ) -> None:
+        """Envia o email fora do ciclo da requisicao.
+
+        O envio SMTP sincrono deixava a resposta para emails cadastrados bem
+        mais lenta que para os nao cadastrados (oraculo de tempo), e a falha de
+        SMTP virava 500 so para emails existentes (oraculo de enumeracao).
+        """
+        # pylint: disable=protected-access
+        flask_app = app._get_current_object()  # type: ignore[attr-defined]
+        smtp_config = self._get_smtp_config()
+
+        def _send() -> None:
+            with flask_app.app_context():
+                try:
+                    self._send_reset_email(email, reset_url, first_name, smtp_config)
+                    logger.info("Password reset email sent to user id=%s", user_id)
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception(
+                        "Failed to send password reset email to user id=%s", user_id
+                    )
+
+        threading.Thread(
+            target=_send, name="forgot-password-email", daemon=True
+        ).start()
 
     @expose("/request", methods=("POST",))
     @safe
@@ -192,14 +298,11 @@ class ForgotPasswordRestApi(BaseSupersetApi):
 
         try:
             reset_url = self._get_reset_url(token)
-            self._send_reset_email(user.email, reset_url, user.first_name)
-            logger.info("Password reset email sent to user id=%s", user.id)
-        except Exception:
+            self._dispatch_reset_email(user.email, reset_url, user.first_name, user.id)
+        except Exception:  # pylint: disable=broad-except
+            # Nunca diferenciar a resposta: falha aqui nao pode revelar o email.
             logger.exception(
-                "Failed to send password reset email to user id=%s", user.id
-            )
-            return self.response_500(
-                message="Erro ao enviar email. Tente novamente mais tarde."
+                "Failed to dispatch password reset email to user id=%s", user.id
             )
 
         return generic_response
