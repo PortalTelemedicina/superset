@@ -36,6 +36,11 @@ from superset.views.forgot_password.schemas import (
     ForgotPasswordRequestSchema,
     ResetPasswordRequestSchema,
 )
+from superset.views.forgot_password.tokens import (
+    generate_reset_token,
+    load_reset_token,
+    token_matches_user,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -180,9 +185,10 @@ class ForgotPasswordRestApi(BaseSupersetApi):
             logger.info("Password reset requested for unknown/inactive email")
             return generic_response
 
-        # itsdangerous: gera token URL-safe com timestamp
+        # itsdangerous: token URL-safe com timestamp. O payload inclui um
+        # fingerprint do hash de senha atual para o token ser de uso único.
         serializer = self._get_serializer()
-        token = serializer.dumps(user.email)
+        token = generate_reset_token(serializer, app.config["SECRET_KEY"], user)
 
         try:
             reset_url = self._get_reset_url(token)
@@ -246,7 +252,7 @@ class ForgotPasswordRestApi(BaseSupersetApi):
         max_age = app.config.get("FORGOT_PASSWORD_TOKEN_EXPIRATION", 3600)
 
         try:
-            email = serializer.loads(token, max_age=max_age)
+            payload = load_reset_token(serializer, token, max_age=max_age)
         except SignatureExpired:
             logger.warning("Expired password reset token used")
             return self.response_400(
@@ -256,8 +262,20 @@ class ForgotPasswordRestApi(BaseSupersetApi):
             logger.warning("Invalid password reset token used")
             return self.response_400(message="Link de redefinição inválido.")
 
-        user = self._find_user_by_email(email)
-        if not user or not user.is_active:
+        # FOR UPDATE serializa resets concorrentes com o mesmo token: o segundo
+        # só lê a linha depois do commit do primeiro e vê o hash novo.
+        sm = self.appbuilder.sm
+        user = (
+            sm.session.query(sm.user_model)
+            .filter(sm.user_model.id == payload["uid"])
+            .with_for_update()
+            .one_or_none()
+        )
+        if not token_matches_user(payload, app.config["SECRET_KEY"], user):
+            # Token já usado (senha mudou depois da emissão) ou de outro usuário
+            logger.warning("Reused or stale password reset token used")
+            return self.response_400(message="Link de redefinição inválido.")
+        if not user.is_active:
             return self.response_400(message="Usuário não encontrado ou inativo.")
 
         # Mesmo padrão de hash usado em views/users/api.py
