@@ -23,6 +23,7 @@ by charts in the dashboard. Currently supports BigQuery only.
 from __future__ import annotations
 
 import logging
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
@@ -58,8 +59,54 @@ def _get_datasets(dataset_ids: set[int]) -> tuple[list[SqlaTable], int]:
     return datasets, missing_count
 
 
-def _escape_table_id(table_id: str) -> str:
-    return table_id.replace("'", "''")
+# Strict allow-lists for BigQuery identifiers. Values come from dataset
+# metadata (catalog/schema/table_name and extra.freshness_table), which is
+# editable by dataset owners, so they must never reach the SQL unvalidated.
+# Project: standard id, optionally domain-scoped ("example.com:my-project").
+_BQ_PROJECT_RE = re.compile(
+    r"^(?:[a-z0-9][a-z0-9.-]{0,62}:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$"
+)
+# Dataset: letters, digits and underscore only (BigQuery rule).
+_BQ_DATASET_RE = re.compile(r"^[A-Za-z0-9_]{1,1024}$")
+# Table: restricted to ASCII letters, digits, underscore and dash. Tables with
+# other characters are skipped (counted as missing) instead of queried.
+_BQ_TABLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,1024}$")
+
+
+def _is_valid_bq_identifiers(catalog: Any, schema: Any, table_name: Any) -> bool:
+    return (
+        isinstance(catalog, str)
+        and isinstance(schema, str)
+        and isinstance(table_name, str)
+        and bool(_BQ_PROJECT_RE.fullmatch(catalog))
+        and bool(_BQ_DATASET_RE.fullmatch(schema))
+        and bool(_BQ_TABLE_RE.fullmatch(table_name))
+    )
+
+
+def _build_bigquery_metadata_query(
+    catalog: str,
+    schema: str,
+    table_names: set[str],
+) -> tuple[str, dict[str, str]]:
+    """Build the __TABLES__ query with validated identifiers and bound values.
+
+    Raises ValueError if any identifier fails validation.
+    """
+    if not _BQ_PROJECT_RE.fullmatch(catalog) or not _BQ_DATASET_RE.fullmatch(schema):
+        raise ValueError("Invalid BigQuery project or dataset identifier")
+    params: dict[str, str] = {}
+    for idx, table_name in enumerate(sorted(table_names)):
+        if not _BQ_TABLE_RE.fullmatch(table_name):
+            raise ValueError("Invalid BigQuery table identifier")
+        params[f"table_id_{idx}"] = table_name
+    placeholders = ", ".join(f":{name}" for name in params)
+    query = (
+        "SELECT table_id, last_modified_time, type "
+        f"FROM `{catalog}`.`{schema}`.__TABLES__ "
+        f"WHERE table_id IN ({placeholders})"
+    )
+    return query, params
 
 
 def _format_utc(dt: datetime | None) -> str | None:
@@ -113,22 +160,18 @@ def _query_bigquery_metadata(
     schema: str,
     table_names: set[str],
 ) -> list[Any] | None:
-    escaped_table_ids = [
-        f"'{_escape_table_id(table_name)}'" for table_name in table_names
-    ]
-    if not escaped_table_ids:
+    if not table_names:
         return []
 
-    # Table IDs are single-quoted literals from _escape_table_id (not user SQL).
-    query = (
-        "SELECT table_id, last_modified_time, type "
-        f"FROM `{catalog}.{schema}.__TABLES__` "
-        f"WHERE table_id IN ({', '.join(sorted(escaped_table_ids))})"
-    )
+    try:
+        query, params = _build_bigquery_metadata_query(catalog, schema, table_names)
+    except ValueError:
+        logger.warning("Skipping freshness metadata: invalid BigQuery identifier")
+        return None
 
     try:
         with database.get_sqla_engine(catalog=catalog, schema=schema) as engine:
-            return engine.execute(text(query)).fetchall()
+            return engine.execute(text(query).bindparams(**params)).fetchall()
     except Exception as ex:
         logger.warning(
             "Error fetching BigQuery freshness metadata for %s.%s: %s",
@@ -167,6 +210,14 @@ def _collect_bigquery_tables(
             catalog, schema, table_name = override
 
         if not catalog or not schema or not table_name:
+            skipped["missing"] += 1
+            continue
+
+        if not _is_valid_bq_identifiers(catalog, schema, table_name):
+            logger.warning(
+                "Skipping dataset %s in freshness: invalid BigQuery identifier",
+                dataset.id,
+            )
             skipped["missing"] += 1
             continue
 
